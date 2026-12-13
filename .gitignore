@@ -38,3 +38,5 @@ Thumbs.db
 .idea/
 
 code/cache/
+
+output.submitted.backup.csv
