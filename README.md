@@ -10,12 +10,34 @@ Every campaign request passes through an evidence-gating, multi-provider synthes
 
 ```mermaid
 flowchart LR
-    A[Campaign Request & Creative Assets] --> B[Point-in-Time Data Gate<br/>code/tools.py]
-    B -->|Filter as_of & settles_on| C[Multi-Provider LLM Synthesis<br/>code/agent.py]
-    C -->|Gemini / Groq / OpenAI / OpenRouter| D[Deterministic Reconciliation<br/>code/agent.py]
-    D -->|Primary KPI + Secondary Caps + Budget Sum| E[Batch Output CSV<br/>code/main.py]
-    E --> F[Independent Verifier<br/>code/evaluator.py]
-    F -->|Schema + Grounding + Leakage Audit| G[Verified Predictions]
+    subgraph Inputs["1. Inputs (dataset/)"]
+        REQ["Campaign Requests (CSV / JSON)"]
+        DATA["Campaign & Ad Performance Records"]
+        MEDIA["Creative Assets (Copy, Image, Video)"]
+    end
+
+    subgraph Engine["2. Agent & Guardrail Pipeline (code/)"]
+        MAIN["main.py (Async Batch Runner)"]
+        TOOLS["tools.py (Point-in-Time Data Gate)"]
+        AGENT["agent.py (Multi-LLM + Media Cache)"]
+        GUARD["Deterministic Budget Reconciler"]
+    end
+
+    subgraph Outputs["3. Outputs & Verification"]
+        CSV["output.csv (Schema-Valid JSON)"]
+        EVAL["evaluator.py (Independent Constraint Audit)"]
+        REP["code/evaluation/ (Summary Reports)"]
+    end
+
+    REQ --> MAIN
+    DATA --> TOOLS
+    MEDIA --> AGENT
+    MAIN <--> TOOLS
+    MAIN <--> AGENT
+    AGENT --> GUARD
+    GUARD --> CSV
+    CSV --> EVAL
+    EVAL --> REP
 ```
 
 ---
@@ -68,7 +90,7 @@ flowchart LR
 
 3. **Run the agent, verifier, and test suite:**
    ```bash
-   # Smoke test on synthetic sample requests
+   # Smoke test on sample requests
    python code/main.py --mode sample --limit 5
 
    # Full batch run with concurrent workers
