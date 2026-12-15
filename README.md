@@ -65,7 +65,7 @@ flowchart LR
 │   ├── requirements.txt  # Python dependencies
 │   └── evaluation/       # Sample evaluation reports
 ├── dataset/
-│   └── sample_requests.json  # Synthetic campaign requests for local runs
+│   └── build_sample_dataset.py  # Generates synthetic CSV & SQLite fixtures
 ├── tests/
 │   └── test_guardrails.py    # Unit tests for cutoff gates, budget caps, and cache resilience
 └── README.md
