@@ -8,3 +8,5 @@ code/cache/
 *.csv
 *.zip
 log.txt
+
+brag-output/
