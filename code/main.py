@@ -7,7 +7,7 @@ from typing import Any, Dict, List
 
 from agent import UsageTracker, run_case_agent
 from evaluator import EXPECTED_HEADER, evaluate_row, write_evaluation_reports
-from tools import DATASET_DIR, REPO_ROOT
+from tools import DATASET_DIR, REPO_ROOT, get_case_evidence, validate_and_reconcile_plan
 
 
 def read_csv_rows(path: Path) -> List[Dict[str, Any]]:
@@ -16,11 +16,40 @@ def read_csv_rows(path: Path) -> List[Dict[str, Any]]:
 
 
 def write_csv_rows(path: Path, rows: List[Dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="\n") as f:
         writer = csv.DictWriter(f, fieldnames=EXPECTED_HEADER, lineterminator="\n")
         writer.writeheader()
         for r in rows:
             writer.writerow({k: r[k] for k in EXPECTED_HEADER})
+
+
+def _build_deterministic_fallback_row(req: Dict[str, Any]) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    cid = req["case_id"]
+    ev = get_case_evidence(req)
+    plan, issues = validate_and_reconcile_plan(
+        {
+            "allocations_json": ev.get("recommended_allocations", []),
+            "decision_metrics_json": ev.get("canonical_decision_metrics", []),
+            "creative_recommendations_json": [],
+            "comparisons_json": [],
+            "evidence_refs_json": [],
+            "rationale": "",
+        },
+        ev,
+    )
+    row = {
+        "case_id": cid,
+        "allocations_json": json.dumps(plan["allocations_json"], separators=(",", ":")),
+        "unallocated_budget_usd": str(plan["unallocated_budget_usd"]),
+        "decision_metrics_json": json.dumps(plan["decision_metrics_json"], separators=(",", ":")),
+        "creative_recommendations_json": json.dumps(plan["creative_recommendations_json"], separators=(",", ":")),
+        "comparisons_json": json.dumps(plan["comparisons_json"], separators=(",", ":")),
+        "evidence_refs_json": json.dumps(plan["evidence_refs_json"], separators=(",", ":")),
+        "rationale": plan["rationale"],
+    }
+    trace = {"case_id": cid, "steps": ["get_case_evidence", "validate_and_reconcile_plan"], "issues": issues, "final_row": row}
+    return row, trace
 
 
 async def process_dataset(
@@ -40,8 +69,8 @@ async def process_dataset(
         for g in read_csv_rows(gold_path):
             gold_map[g["case_id"]] = g
 
-    # Load one sample example for structural style guidance (never the current case_id)
-    sample_gold = read_csv_rows(DATASET_DIR / "sample_output.csv")
+    sample_gold_path = DATASET_DIR / "sample_output.csv"
+    sample_gold = read_csv_rows(sample_gold_path) if sample_gold_path.exists() else []
     default_example = sample_gold[0] if sample_gold else None
 
     traces_dir = eval_dir / "traces"
@@ -56,7 +85,6 @@ async def process_dataset(
         cid = req["case_id"]
         trace_file = traces_dir / f"{cid}.json"
 
-        # Resume from checkpoint if already completed
         if trace_file.exists():
             try:
                 saved = json.loads(trace_file.read_text(encoding="utf-8"))
@@ -70,42 +98,29 @@ async def process_dataset(
 
         ex = default_example if (default_example and default_example["case_id"] != cid) else (sample_gold[1] if len(sample_gold) > 1 else None)
         async with sem:
-            for attempt in range(8):
+            for attempt in range(4):
                 try:
                     row, trace = await run_case_agent(req, tracker, few_shot_example=ex, attempt=attempt)
                     trace_file.write_text(json.dumps(trace, indent=2, ensure_ascii=False), encoding="utf-8")
                     results_by_id[cid] = row
                     verdicts_by_id[cid] = evaluate_row(req, row, gold_map.get(cid))
                     return
+                except RuntimeError:
+                    # No LLM API key configured: execute deterministic guardrail engine directly
+                    row, trace = _build_deterministic_fallback_row(req)
+                    trace_file.write_text(json.dumps(trace, indent=2, ensure_ascii=False), encoding="utf-8")
+                    results_by_id[cid] = row
+                    verdicts_by_id[cid] = evaluate_row(req, row, gold_map.get(cid))
+                    return
                 except Exception as exc:
                     print(f"[Warn {cid} try {attempt+1}] {type(exc).__name__}: {str(exc)[:140]}")
-                    if attempt == 7:
-                        from tools import get_case_evidence, validate_and_reconcile_plan
-                        ev = get_case_evidence(req)
-                        plan, issues = validate_and_reconcile_plan(req, {
-                            "allocations_json": ev.get("recommended_allocations", []),
-                            "decision_metrics_json": ev.get("canonical_decision_metrics", []),
-                            "creative_recommendations_json": ev.get("recommended_creative_actions", []),
-                            "comparisons_json": ev.get("recommended_comparisons", []),
-                            "evidence_refs_json": [],
-                            "rationale": "",
-                        })
-                        row = {
-                            "case_id": cid,
-                            "allocations_json": json.dumps(plan["allocations_json"], separators=(",", ":")),
-                            "unallocated_budget_usd": str(plan["unallocated_budget_usd"]),
-                            "decision_metrics_json": json.dumps(plan["decision_metrics_json"], separators=(",", ":")),
-                            "creative_recommendations_json": json.dumps(plan["creative_recommendations_json"], separators=(",", ":")),
-                            "comparisons_json": json.dumps(plan["comparisons_json"], separators=(",", ":")),
-                            "evidence_refs_json": json.dumps(plan["evidence_refs_json"], separators=(",", ":")),
-                            "rationale": plan["rationale"],
-                        }
-                        trace = {"case_id": cid, "steps": ["get_case_evidence", "validate_and_reconcile_plan"], "issues": issues, "output": row}
+                    if attempt == 3:
+                        row, trace = _build_deterministic_fallback_row(req)
                         trace_file.write_text(json.dumps(trace, indent=2, ensure_ascii=False), encoding="utf-8")
                         results_by_id[cid] = row
                         verdicts_by_id[cid] = evaluate_row(req, row, gold_map.get(cid))
                         return
-                    await asyncio.sleep(20.0 if ("429" in str(exc) or "503" in str(exc)) else 3.0 * (attempt + 1))
+                    await asyncio.sleep(2.0 * (attempt + 1))
 
     total = len(requests)
     print(f"Running {total} cases from {requests_path.name} with concurrency={concurrency}...")
@@ -130,8 +145,8 @@ async def process_dataset(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="HackerRank Orchestrate Dec 2026 Marketing Campaign Agent")
-    parser.add_argument("--mode", choices=["sample", "full"], default="full", help="Run sample validation or full 500 scored requests")
+    parser = argparse.ArgumentParser(description="Campaign Budget Allocation Agent CLI")
+    parser.add_argument("--mode", choices=["sample", "full"], default="sample", help="Run sample validation or full dataset")
     parser.add_argument("--concurrency", type=int, default=10, help="Concurrent API requests")
     parser.add_argument("--limit", type=int, default=0, help="Optional limit on number of rows for quick smoke tests")
     args = parser.parse_args()

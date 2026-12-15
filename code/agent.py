@@ -18,7 +18,11 @@ MEDIA_CACHE_FILE = CACHE_DIR / "media_cache.json"
 _MEDIA_CACHE: Dict[str, str] = {}
 if MEDIA_CACHE_FILE.exists():
     try:
-        _MEDIA_CACHE = json.loads(MEDIA_CACHE_FILE.read_text(encoding="utf-8"))
+        raw_cache = json.loads(MEDIA_CACHE_FILE.read_text(encoding="utf-8"))
+        _MEDIA_CACHE = {
+            k: v for k, v in raw_cache.items()
+            if isinstance(v, str) and "(fallback:" not in v and not v.startswith("Media missing")
+        }
     except Exception:
         _MEDIA_CACHE = {}
 
@@ -112,7 +116,7 @@ COMPACT_SCHEMA_GUIDE = """{
 
 SYSTEM_PROMPT = """You are a senior performance marketing decision agent. Return ONLY valid JSON matching the schema.
 RULES:
-1. CUTOFF & GUARDRAILS: Only fund eligible scopes (eligible==1) with confirmed secondary meets_limit==true, respecting scope max_spend_usd, ad_limits, and total budget_usd. Use recommended_allocations (funding eligible passing winners up to their full scope/ad spend cap?do NOT hold back budget for proposed A/B tests) unless campaign_brief explicitly forbids a scope or ad. Put only true leftover budget in unallocated_budget_usd.
+1. CUTOFF & GUARDRAILS: Only fund eligible scopes (eligible==1) with confirmed secondary meets_limit==true, respecting scope max_spend_usd, ad_limits, and total budget_usd. Use recommended_allocations unless campaign_brief explicitly forbids a scope or ad. Put only true leftover budget in unallocated_budget_usd.
 2. CREATIVE: Only include creative_recommendations_json when video_segments, media_notes, or brief/copy flaws reveal a concrete actionable edit (cite exact timestamps like "00:03–00:04" and valid source_id). Otherwise return [].
 3. COMPARISONS: Include analyzed A/B tests from ab_tests (status="analyzed", comparison_id, arms, varied, held_fixed, finding). Include a status="proposed" follow-up test ONLY when a creative/test proposal is warranted by the evidence or brief. Otherwise return [].
 4. EVIDENCE & RATIONALE: Cite valid source_ids from valid_source_ids and write a clear, concrete rationale."""
@@ -135,10 +139,10 @@ class UsageTracker:
         by_model: Dict[str, Dict[str, Any]] = {}
         rates = {
             "gemini-2.5-flash": (0.15, 0.60),
+            "gemini-2.5-flash-lite": (0.08, 0.30),
             "gpt-4o-mini": (0.15, 0.60),
             "openai/gpt-oss-120b": (0.15, 0.60),
             "openai/gpt-oss-20b": (0.08, 0.30),
-            "qwen/qwen3.8-27b": (0.10, 0.30),
             "qwen/qwen3-32b": (0.10, 0.30),
             "llama-3.1-8b-instant": (0.05, 0.08),
         }
@@ -226,14 +230,14 @@ def _resolve_groq_models(api_key: str) -> Dict[str, Any]:
         if vmatches:
             vlm_chosen = vmatches[0]
             break
-    print(f"[Groq] Active model pool={pool}, vlm_model={vlm_chosen or 'metadata-mode'}")
     _GROQ_MODELS_CACHE = {"models": pool, "vlm_model": vlm_chosen}
     return _GROQ_MODELS_CACHE
 
 
 def get_backend_config() -> Dict[str, Any]:
     if os.getenv("GEMINI_API_KEY"):
-        models = ["gemini-3.5-flash-lite"]
+        override = os.getenv("GEMINI_MODEL")
+        models = [override] if override else ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
         return {"provider": "google", "model": models[0], "models": models, "api_key": os.environ["GEMINI_API_KEY"]}
     if os.getenv("GROQ_API_KEY"):
         resolved = _resolve_groq_models(os.environ["GROQ_API_KEY"])
@@ -246,17 +250,13 @@ def get_backend_config() -> Dict[str, Any]:
             "vlm_model": resolved["vlm_model"],
             "api_key": os.environ["GROQ_API_KEY"],
         }
-    if os.getenv("GEMINI_API_KEY"):
-        override = os.getenv("GEMINI_MODEL")
-        models = [override] if override else ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
-        return {"provider": "google", "model": models[0], "models": models, "api_key": os.environ["GEMINI_API_KEY"]}
     if os.getenv("OPENAI_API_KEY"):
         m = os.getenv("OPENAI_MODEL") or "gpt-4o-mini"
         return {"provider": "openai", "model": m, "models": [m], "api_key": os.environ["OPENAI_API_KEY"]}
     if os.getenv("OPENROUTER_API_KEY"):
         m = os.getenv("OPENROUTER_MODEL") or "google/gemini-2.5-flash"
         return {"provider": "openrouter", "model": m, "models": [m], "api_key": os.environ["OPENROUTER_API_KEY"]}
-    raise RuntimeError("Set GROQ_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY.")
+    raise RuntimeError("Set GEMINI_API_KEY, GROQ_API_KEY, OPENAI_API_KEY, or OPENROUTER_API_KEY.")
 
 
 async def inspect_media_tool(ad: Dict[str, Any], cfg: Dict[str, Any], tracker: UsageTracker) -> str:
@@ -278,6 +278,7 @@ async def inspect_media_tool(ad: Dict[str, Any], cfg: Dict[str, Any], tracker: U
     )
 
     desc = ""
+    cacheable = False
     try:
         if cfg["provider"] == "google" and ext in (".jpg", ".jpeg", ".png", ".webp"):
             from google import genai
@@ -291,6 +292,7 @@ async def inspect_media_tool(ad: Dict[str, Any], cfg: Dict[str, Any], tracker: U
                 contents=[img, prompt],
             )
             desc = (resp.text or "").strip()
+            cacheable = bool(desc)
             um = getattr(resp, "usage_metadata", None)
             tracker.log("google", cfg["model"], "vlm_media_inspect", getattr(um, "prompt_token_count", 250) or 250, getattr(um, "candidates_token_count", 80) or 80)
         elif cfg["provider"] in ("openai", "openrouter", "groq") and ext in (".jpg", ".jpeg", ".png", ".webp") and (cfg["provider"] != "groq" or cfg.get("vlm_model")):
@@ -314,19 +316,24 @@ async def inspect_media_tool(ad: Dict[str, Any], cfg: Dict[str, Any], tracker: U
                 max_tokens=120,
             )
             desc = (resp.choices[0].message.content or "").strip()
+            cacheable = bool(desc)
             u = resp.usage
             tracker.log(cfg["provider"], v_model, "vlm_media_inspect", getattr(u, "prompt_tokens", 250) or 250, getattr(u, "completion_tokens", 80) or 80)
         else:
             size_kb = round(full_path.stat().st_size / 1024, 1)
             desc = f"Media asset {rel_path} ({size_kb} KB); see ad_copy/cta and video_segment_metrics."
+            cacheable = True
     except Exception as exc:
-        desc = f"Media asset {rel_path} (fallback: {exc})."
+        # Do not persist transient API errors (e.g. 400/429) to disk cache
+        return f"Media asset {rel_path} (transient error: {type(exc).__name__})."
 
-    _MEDIA_CACHE[ad_id] = desc
-    try:
-        MEDIA_CACHE_FILE.write_text(json.dumps(_MEDIA_CACHE, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+    if cacheable and desc:
+        _MEDIA_CACHE[ad_id] = desc
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            MEDIA_CACHE_FILE.write_text(json.dumps(_MEDIA_CACHE, indent=2), encoding="utf-8")
+        except Exception:
+            pass
     return desc
 
 
@@ -429,7 +436,6 @@ async def _call_openai_compat_json(
     except RateLimitError as rle:
         if "tokens per day" in str(rle).lower() or "tpd" in str(rle).lower():
             if model not in _EXHAUSTED_MODELS:
-                print(f"[Groq] Model {model} hit daily TPD limit; routing remaining cases to other models.")
                 _EXHAUSTED_MODELS.add(model)
         raise
     except Exception:
@@ -457,8 +463,8 @@ async def _call_openai_compat_json(
     return parsed, getattr(u, "prompt_tokens", 1000) or 1000, getattr(u, "completion_tokens", 200) or 200
 
 
-
 _GOOGLE_USE_VERTEX: Optional[bool] = None
+
 
 async def _run_google_plan(cfg: Dict[str, Any], chosen_model: str, user_prompt: str, tracker: Any) -> Dict[str, Any]:
     global _GOOGLE_USE_VERTEX
@@ -488,6 +494,7 @@ async def _run_google_plan(cfg: Dict[str, Any], chosen_model: str, user_prompt: 
         except Exception as e:
             last_err = e
     raise last_err
+
 
 async def run_case_agent(
     request_row: Dict[str, Any],

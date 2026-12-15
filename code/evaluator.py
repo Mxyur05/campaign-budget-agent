@@ -1,9 +1,12 @@
-﻿import csv
+﻿import argparse
+import csv
 import json
+import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from tools import DATASET_DIR, get_case_evidence
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DATASET_DIR = REPO_ROOT / "dataset"
 
 EXPECTED_HEADER = [
     "case_id",
@@ -17,17 +20,158 @@ EXPECTED_HEADER = [
 ]
 
 
+def _query_sqlite(dataset_dir: Path, db_name: str, sql: str, params: Tuple[Any, ...] = ()) -> List[Dict[str, Any]]:
+    db_path = dataset_dir / db_name
+    if not db_path.exists():
+        return []
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def _check_operator(value: float, operator: str, limit: float) -> bool:
+    op = (operator or "").strip()
+    if op == "<=":
+        return value <= limit + 1e-9
+    if op == "<":
+        return value < limit - 1e-9
+    if op == ">=":
+        return value >= limit - 1e-9
+    if op == ">":
+        return value > limit + 1e-9
+    if op in ("==", "="):
+        return abs(value - limit) < 1e-6
+    return False
+
+
+def load_independent_case_context(
+    request_row: Dict[str, Any],
+    dataset_dir: Path = DATASET_DIR,
+) -> Dict[str, Any]:
+    """Independently queries raw SQLite tables without sharing agent helper logic."""
+    case_id = request_row["case_id"]
+    campaign_id = request_row["campaign_id"]
+    as_of = request_row["as_of"]
+    secondary_metric = request_row["secondary_metric"]
+    secondary_op = request_row["secondary_operator"]
+    secondary_limit = (
+        float(request_row["secondary_limit_pct"])
+        if request_row.get("secondary_limit_pct") not in (None, "")
+        else None
+    )
+
+    scopes = _query_sqlite(dataset_dir, "case_scopes.sqlite", "SELECT * FROM case_scopes WHERE case_id = ?", (case_id,))
+    scope_map = {s["scope_id"]: s for s in scopes}
+
+    valid_ids = {case_id} | set(scope_map.keys())
+    for a in _query_sqlite(dataset_dir, "ads.sqlite", "SELECT * FROM ads WHERE campaign_id = ?", (campaign_id,)):
+        valid_ids.add(a["ad_id"])
+
+    scope_ids = list(scope_map.keys())
+    deliveries: List[Dict[str, Any]] = []
+    ad_limits_map: Dict[Tuple[str, str], float] = {}
+
+    if scope_ids:
+        ph = ",".join("?" for _ in scope_ids)
+        deliveries = _query_sqlite(
+            dataset_dir,
+            "delivery_report.sqlite",
+            f"SELECT * FROM delivery_report WHERE scope_id IN ({ph}) AND delivery_date <= ?",
+            tuple(scope_ids) + (as_of,),
+        )
+        for lim in _query_sqlite(
+            dataset_dir,
+            "ad_limits.sqlite",
+            f"SELECT * FROM ad_limits WHERE scope_id IN ({ph}) AND reported_on <= ? AND effective_on <= ?",
+            tuple(scope_ids) + (as_of, as_of),
+        ):
+            valid_ids.add(lim["limit_id"])
+            if lim.get("max_spend_usd") is not None:
+                ad_limits_map[(lim["ad_id"], lim["scope_id"])] = float(lim["max_spend_usd"])
+
+    confirmed_passing_pairs = set()
+    if deliveries:
+        d_ids = [d["delivery_id"] for d in deliveries]
+        valid_ids.update(d_ids)
+        ph = ",".join("?" for _ in d_ids)
+
+        settled_outcomes = set()
+        for o in _query_sqlite(
+            dataset_dir,
+            "outcome_reports.sqlite",
+            f"SELECT * FROM outcome_reports WHERE delivery_id IN ({ph}) AND reported_on <= ?",
+            tuple(d_ids) + (as_of,),
+        ):
+            valid_ids.add(o["report_id"])
+            if o["count"] is not None and (o["settles_on"] is None or o["settles_on"] <= as_of):
+                settled_outcomes.add(o["delivery_id"])
+
+        latest_sec_by_deliv: Dict[str, Dict[str, Any]] = {}
+        for s in _query_sqlite(
+            dataset_dir,
+            "secondary_reports.sqlite",
+            f"SELECT * FROM secondary_reports WHERE delivery_id IN ({ph}) AND reported_on <= ? ORDER BY reported_on ASC",
+            tuple(d_ids) + (as_of,),
+        ):
+            valid_ids.add(s["report_id"])
+            if s["metric"] == secondary_metric:
+                latest_sec_by_deliv[s["delivery_id"]] = s
+
+        for d in deliveries:
+            did = d["delivery_id"]
+            sec = latest_sec_by_deliv.get(did)
+            if did not in settled_outcomes or not sec:
+                continue
+            if sec["numerator"] is None or sec["denominator"] is None or sec["denominator"] <= 0:
+                continue
+            if sec["settles_on"] is not None and sec["settles_on"] > as_of:
+                continue
+            pct = 100.0 * float(sec["numerator"]) / float(sec["denominator"])
+            if secondary_limit is not None and _check_operator(pct, secondary_op, secondary_limit):
+                confirmed_passing_pairs.add((d["ad_id"], d["scope_id"]))
+
+        for ab in _query_sqlite(
+            dataset_dir,
+            "ab_tests.sqlite",
+            f"SELECT * FROM ab_tests WHERE delivery_id IN ({ph}) AND reported_on <= ?",
+            tuple(d_ids) + (as_of,),
+        ):
+            valid_ids.add(ab["comparison_id"])
+
+        for vs in _query_sqlite(
+            dataset_dir,
+            "video_segment_metrics.sqlite",
+            f"SELECT * FROM video_segment_metrics WHERE delivery_id IN ({ph}) AND reported_on <= ?",
+            tuple(d_ids) + (as_of,),
+        ):
+            valid_ids.add(vs["segment_report_id"])
+
+    return {
+        "budget_usd": float(request_row["budget_usd"]),
+        "scope_map": scope_map,
+        "ad_limits_map": ad_limits_map,
+        "confirmed_passing_pairs": confirmed_passing_pairs,
+        "valid_source_ids": valid_ids,
+    }
+
+
 def evaluate_row(
     request_row: Dict[str, Any],
     pred_row: Dict[str, Any],
     gold_row: Optional[Dict[str, Any]] = None,
+    dataset_dir: Path = DATASET_DIR,
 ) -> Dict[str, Any]:
-    """Evaluates a single generated plan across Evidence, Reasoning, and Decision rubrics."""
+    """Independently audits Evidence, Point-in-Time Cutoffs, Guardrail Caps, and Budget Conservation."""
     case_id = request_row["case_id"]
-    evidence = get_case_evidence(request_row)
-    budget = float(evidence["budget_usd"])
-    scope_map = {s["scope_id"]: s for s in evidence["case_scopes"]}
-    valid_ids = set(evidence["valid_source_ids"])
+    ctx = load_independent_case_context(request_row, dataset_dir=dataset_dir)
+    budget = ctx["budget_usd"]
+    scope_map = ctx["scope_map"]
+    ad_limits_map = ctx["ad_limits_map"]
+    confirmed_pairs = ctx["confirmed_passing_pairs"]
+    valid_ids = ctx["valid_source_ids"]
 
     reasons: List[str] = []
     passed = True
@@ -35,8 +179,6 @@ def evaluate_row(
     try:
         allocs = json.loads(pred_row["allocations_json"])
         metrics = json.loads(pred_row["decision_metrics_json"])
-        creative = json.loads(pred_row["creative_recommendations_json"])
-        comps = json.loads(pred_row["comparisons_json"])
         refs = json.loads(pred_row["evidence_refs_json"])
         unalloc = float(pred_row["unallocated_budget_usd"])
     except Exception as exc:
@@ -47,7 +189,7 @@ def evaluate_row(
             "steps": "JSON parse check",
         }
 
-    # 1. Evidence check
+    # 1. Grounded evidence citations
     if not refs:
         passed = False
         reasons.append("No evidence_refs_json citations")
@@ -56,19 +198,33 @@ def evaluate_row(
         passed = False
         reasons.append(f"Invalid source_ids: {bad_refs}")
 
-    # 2. Decision check (budget & scope eligibility)
+    # 2. Exact budget conservation
     alloc_sum = sum(float(a.get("allocation_usd", 0)) for a in allocs)
     if abs((alloc_sum + unalloc) - budget) > 0.05:
         passed = False
         reasons.append(f"Budget mismatch: {alloc_sum} + {unalloc} != {budget}")
 
+    # 3. Point-in-time cutoff, scope eligibility, and spend caps
     for a in allocs:
+        aid = a.get("ad_variant_id")
         sid = (a.get("scope") or {}).get("scope_id")
+        amt = float(a.get("allocation_usd", 0))
         if sid not in scope_map or scope_map[sid].get("eligible") != 1:
             passed = False
             reasons.append(f"Ineligible scope funded: {sid}")
+            continue
+        if (aid, sid) not in confirmed_pairs:
+            passed = False
+            reasons.append(f"Unsettled or guardrail-violating pair funded: {aid}@{sid}")
+        sc_cap = float(scope_map[sid].get("max_spend_usd") or 0)
+        if amt > sc_cap + 1e-6:
+            passed = False
+            reasons.append(f"Scope spend cap exceeded on {sid}: {amt} > {sc_cap}")
+        if (aid, sid) in ad_limits_map and amt > ad_limits_map[(aid, sid)] + 1e-6:
+            passed = False
+            reasons.append(f"Ad spend limit exceeded on {aid}@{sid}: {amt} > {ad_limits_map[(aid, sid)]}")
 
-    # 3. Reasoning check (metrics & rationale)
+    # 4. Reasoning check
     if not metrics:
         passed = False
         reasons.append("Empty decision_metrics_json")
@@ -76,7 +232,6 @@ def evaluate_row(
         passed = False
         reasons.append("Empty rationale")
 
-    # Optional comparison against ground truth (for sample set)
     gold_notes = []
     if gold_row:
         gold_unalloc = float(gold_row["unallocated_budget_usd"])
@@ -100,7 +255,7 @@ def evaluate_row(
         "case_id": case_id,
         "verdict": verdict,
         "reason": summary_reason,
-        "steps": "get_case_evidence -> inspect_creative_media -> synthesize_campaign_plan -> validate_and_reconcile_plan",
+        "steps": "independent_sqlite_audit -> cutoff_and_cap_check -> budget_reconciliation",
     }
 
 
@@ -151,3 +306,34 @@ def write_evaluation_reports(
         )
 
     (eval_dir / "usage_report.md").write_text("\n".join(u_lines) + "\n", encoding="utf-8")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Independent Campaign Plan Verifier")
+    parser.add_argument("--requests", type=Path, default=DATASET_DIR / "sample_marketing_requests.csv")
+    parser.add_argument("--predictions", type=Path, default=Path(__file__).resolve().parent / "evaluation" / "sample_predictions.csv")
+    parser.add_argument("--gold", type=Path, default=DATASET_DIR / "sample_output.csv")
+    args = parser.parse_args()
+
+    if not args.predictions.exists():
+        raise FileNotFoundError(f"Predictions CSV not found at {args.predictions}. Run code/main.py first.")
+
+    with args.requests.open("r", encoding="utf-8", newline="") as f:
+        req_map = {r["case_id"]: r for r in csv.DictReader(f)}
+    gold_map: Dict[str, Dict[str, Any]] = {}
+    if args.gold and args.gold.exists():
+        with args.gold.open("r", encoding="utf-8", newline="") as f:
+            gold_map = {r["case_id"]: r for r in csv.DictReader(f)}
+
+    with args.predictions.open("r", encoding="utf-8", newline="") as f:
+        preds = list(csv.DictReader(f))
+
+    verdicts = [evaluate_row(req_map[p["case_id"]], p, gold_map.get(p["case_id"])) for p in preds if p["case_id"] in req_map]
+    passed = sum(1 for v in verdicts if v["verdict"] == "PASS")
+    for v in verdicts:
+        print(f"[{v['verdict']}] {v['case_id']}: {v['reason']}")
+    print(f"Summary: {passed}/{len(verdicts)} PASS")
+
+
+if __name__ == "__main__":
+    main()

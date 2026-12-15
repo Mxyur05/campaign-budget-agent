@@ -1,0 +1,20 @@
+{
+  "case_id": "case_sample_002",
+  "steps": [
+    "get_case_evidence",
+    "validate_and_reconcile_plan"
+  ],
+  "issues": [
+    "Synthesized fallback rationale."
+  ],
+  "final_row": {
+    "case_id": "case_sample_002",
+    "allocations_json": "[{\"ad_variant_id\":\"ad_201\",\"scope\":{\"scope_id\":\"scope_201\"},\"allocation_usd\":500}]",
+    "unallocated_budget_usd": "300",
+    "decision_metrics_json": "[{\"ad_variant_id\":\"ad_201\",\"scope\":{\"scope_id\":\"scope_201\"},\"spend_usd\":300,\"qualifying_outcomes\":15,\"primary\":{\"name\":\"minimize_cpa\",\"unit\":\"USD\",\"value\":25.0,\"status\":\"confirmed\"},\"secondary\":{\"name\":\"churn_rate\",\"unit\":\"percent\",\"value\":6.0,\"status\":\"confirmed\",\"limit\":10,\"operator\":\"<=\",\"meets_limit\":true}},{\"ad_variant_id\":\"ad_202\",\"scope\":{\"scope_id\":\"scope_202\"},\"spend_usd\":200,\"qualifying_outcomes\":20,\"primary\":{\"name\":\"minimize_cpa\",\"unit\":\"USD\",\"value\":15.0,\"status\":\"confirmed\"},\"secondary\":{\"name\":\"churn_rate\",\"unit\":\"percent\",\"value\":15.0,\"status\":\"confirmed\",\"limit\":10,\"operator\":\"<=\",\"meets_limit\":false}}]",
+    "creative_recommendations_json": "[]",
+    "comparisons_json": "[]",
+    "evidence_refs_json": "[{\"source_id\":\"case_sample_002\",\"detail\":\"Objective minimize_cpa, budget $800, cutoff 2026-11-20.\"},{\"source_id\":\"scope_201\",\"detail\":\"Scope eligible=1, max_spend_usd=$500.0.\"},{\"source_id\":\"scope_202\",\"detail\":\"Scope eligible=1, max_spend_usd=$300.0.\"},{\"source_id\":\"deliv_201\",\"detail\":\"ad_201 in scope_201 on 2026-11-15 spent $300.0.\"},{\"source_id\":\"out_201\",\"detail\":\"Outcome report for ad_201 in scope_201: count=15.\"},{\"source_id\":\"sec_201\",\"detail\":\"Secondary report for ad_201 in scope_201: 6.0/100.0.\"},{\"source_id\":\"deliv_202\",\"detail\":\"ad_202 in scope_202 on 2026-11-16 spent $200.0.\"},{\"source_id\":\"out_202\",\"detail\":\"Outcome report for ad_202 in scope_202: count=20.\"},{\"source_id\":\"sec_202\",\"detail\":\"Secondary report for ad_202 in scope_202: 15.0/100.0.\"}]",
+    "rationale": "Allocated $500 to ad_201 in scope_201, leaving $300 unallocated after enforcing spend caps and confirmed guardrail limits."
+  }
+}

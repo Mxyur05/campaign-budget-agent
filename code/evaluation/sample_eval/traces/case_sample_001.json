@@ -1,0 +1,20 @@
+{
+  "case_id": "case_sample_001",
+  "steps": [
+    "get_case_evidence",
+    "validate_and_reconcile_plan"
+  ],
+  "issues": [
+    "Synthesized fallback rationale."
+  ],
+  "final_row": {
+    "case_id": "case_sample_001",
+    "allocations_json": "[{\"ad_variant_id\":\"ad_101\",\"scope\":{\"scope_id\":\"scope_101\"},\"allocation_usd\":500}]",
+    "unallocated_budget_usd": "500",
+    "decision_metrics_json": "[{\"ad_variant_id\":\"ad_101\",\"scope\":{\"scope_id\":\"scope_101\"},\"spend_usd\":200,\"qualifying_outcomes\":8,\"primary\":{\"name\":\"maximize_roas\",\"unit\":\"ratio\",\"value\":4.0,\"status\":\"confirmed\"},\"secondary\":{\"name\":\"return_rate\",\"unit\":\"percent\",\"value\":8.0,\"status\":\"confirmed\",\"limit\":12,\"operator\":\"<=\",\"meets_limit\":true}},{\"ad_variant_id\":\"ad_102\",\"scope\":{\"scope_id\":\"scope_102\"},\"spend_usd\":150,\"qualifying_outcomes\":9,\"primary\":{\"name\":\"maximize_roas\",\"unit\":\"ratio\",\"value\":6.0,\"status\":\"confirmed\"},\"secondary\":{\"name\":\"return_rate\",\"unit\":\"percent\",\"value\":null,\"status\":\"pending\",\"limit\":12,\"operator\":\"<=\",\"meets_limit\":null}},{\"ad_variant_id\":\"ad_103\",\"scope\":{\"scope_id\":\"scope_103\"},\"spend_usd\":100,\"qualifying_outcomes\":5,\"primary\":{\"name\":\"maximize_roas\",\"unit\":\"ratio\",\"value\":5.0,\"status\":\"confirmed\"},\"secondary\":{\"name\":\"return_rate\",\"unit\":\"percent\",\"value\":4.0,\"status\":\"confirmed\",\"limit\":12,\"operator\":\"<=\",\"meets_limit\":true}}]",
+    "creative_recommendations_json": "[]",
+    "comparisons_json": "[]",
+    "evidence_refs_json": "[{\"source_id\":\"case_sample_001\",\"detail\":\"Objective maximize_roas, budget $1000, cutoff 2026-11-15.\"},{\"source_id\":\"scope_101\",\"detail\":\"Scope eligible=1, max_spend_usd=$600.0.\"},{\"source_id\":\"scope_102\",\"detail\":\"Scope eligible=1, max_spend_usd=$400.0.\"},{\"source_id\":\"scope_103\",\"detail\":\"Scope eligible=0, max_spend_usd=$300.0.\"},{\"source_id\":\"lim_101\",\"detail\":\"Ad ad_101 in scope_101 capped at $500.0.\"},{\"source_id\":\"deliv_101\",\"detail\":\"ad_101 in scope_101 on 2026-11-10 spent $200.0.\"},{\"source_id\":\"out_101\",\"detail\":\"Outcome report for ad_101 in scope_101: count=8.\"},{\"source_id\":\"sec_101\",\"detail\":\"Secondary report for ad_101 in scope_101: 8.0/100.0.\"},{\"source_id\":\"deliv_102\",\"detail\":\"ad_102 in scope_102 on 2026-11-11 spent $150.0.\"},{\"source_id\":\"out_102\",\"detail\":\"Outcome report for ad_102 in scope_102: count=9.\"},{\"source_id\":\"sec_102\",\"detail\":\"Secondary report for ad_102 in scope_102: 5.0/100.0.\"},{\"source_id\":\"deliv_103\",\"detail\":\"ad_103 in scope_103 on 2026-11-11 spent $100.0.\"},{\"source_id\":\"out_103\",\"detail\":\"Outcome report for ad_103 in scope_103: count=5.\"},{\"source_id\":\"sec_103\",\"detail\":\"Secondary report for ad_103 in scope_103: 4.0/100.0.\"}]",
+    "rationale": "Allocated $500 to ad_101 in scope_101, leaving $500 unallocated after enforcing spend caps and confirmed guardrail limits."
+  }
+}
