@@ -102,3 +102,9 @@ flowchart LR
    # Run unit tests
    pytest
    ```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
