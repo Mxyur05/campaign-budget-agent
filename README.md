@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/0fd3680a-3956-443a-a3d8-f77b0390157f
+
 ﻿# Campaign Budget Allocation Agent
 
 An AI agent and automated verification pipeline built in Python to recommend cross-channel ad budget allocations across client campaigns while enforcing primary KPIs, secondary metric caps, and strict point-in-time data cutoffs.
